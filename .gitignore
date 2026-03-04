@@ -1,0 +1,5 @@
+# Build output
+/target/
+
+# Secrets — never commit
+.env
