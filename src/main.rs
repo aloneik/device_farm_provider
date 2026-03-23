@@ -29,6 +29,7 @@ async fn main() {
         .with_target(false)
         .with_thread_ids(false)
         .compact()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
     let config = match Config::from_env() {

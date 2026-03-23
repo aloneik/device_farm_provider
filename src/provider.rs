@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::api_client::{ApiClient, ApiError, ProviderEvent, RegisterResult};
 use crate::config::Config;
 use crate::discovery::discover_adb_devices;
-use crate::models::internal::DeviceStatus;
+use crate::models::internal::{DeviceStatus, LocalDevice};
 
 // ─── Session result ───────────────────────────────────────────────────────────
 
@@ -60,6 +60,7 @@ impl Provider {
             provider_id = %self.config.provider_id,
             api_base_url = %self.config.api_base_url,
             poll_interval_secs = self.config.poll_interval.as_secs(),
+            heartbeat_interval_secs = self.config.heartbeat_interval.as_secs(),
             "Device Farm Provider starting"
         );
 
@@ -168,11 +169,13 @@ impl Provider {
         let mut last_reported: HashMap<String, DeviceStatus> = HashMap::new();
 
         // Register devices that are already connected at startup.
+        let initial_adb_state = discover_adb_devices();
         match Self::register_discovered(
             &api,
             &config.provider_id,
             &managed,
             &registered_serials,
+            &initial_adb_state,
         )
         .await
         {
@@ -193,10 +196,15 @@ impl Provider {
         // Fire immediately so status is reported right after registration.
         poll_timer.reset_immediately();
 
+        let mut heartbeat_timer = tokio::time::interval(config.heartbeat_interval);
+        heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 // ── adb poll ──────────────────────────────────────────────
                 _ = poll_timer.tick() => {
+                    let adb_state = discover_adb_devices();
+
                     // Try to register any managed devices that weren't connected at
                     // startup but have appeared since.
                     match Self::register_discovered(
@@ -204,6 +212,7 @@ impl Provider {
                         &config.provider_id,
                         &managed,
                         &registered_serials,
+                        &adb_state,
                     ).await {
                         Ok(newly_registered) => registered_serials.extend(newly_registered),
                         Err(SessionResult::UnknownProvider) => {
@@ -215,9 +224,28 @@ impl Provider {
 
                     Self::poll_and_report(
                         &api,
-                        &registered_serials,
+                        &mut registered_serials,
                         &mut last_reported,
+                        &adb_state,
                     ).await;
+                }
+
+                // ── heartbeat ─────────────────────────────────────────────
+                _ = heartbeat_timer.tick() => {
+                    match api.send_heartbeat(&config.provider_id).await {
+                        Ok(()) => debug!("Heartbeat sent"),
+                        Err(ApiError::UnknownProvider) => {
+                            error!(
+                                provider_id = %config.provider_id,
+                                "Heartbeat 404 — provider ID unknown. Fatal."
+                            );
+                            sse_handle.abort();
+                            return SessionResult::UnknownProvider;
+                        }
+                        Err(ApiError::Transient(e)) => {
+                            warn!(error = %e, "Heartbeat failed (transient)");
+                        }
+                    }
                 }
 
                 // ── incoming SSE event ────────────────────────────────────
@@ -280,8 +308,8 @@ impl Provider {
         provider_id: &str,
         managed: &HashMap<String, String>,
         already_registered: &HashSet<String>,
+        adb_state: &HashMap<String, LocalDevice>,
     ) -> Result<HashSet<String>, SessionResult> {
-        let adb_state = discover_adb_devices();
         let mut newly_registered = HashSet::new();
 
         // Warn about local devices not in the managed map (unknown to the farm).
@@ -342,12 +370,13 @@ impl Provider {
     ///   We DO report Offline if the device physically disconnects.
     async fn poll_and_report(
         api: &ApiClient,
-        registered_serials: &HashSet<String>,
+        registered_serials: &mut HashSet<String>,
         last_reported: &mut HashMap<String, DeviceStatus>,
+        adb_state: &HashMap<String, LocalDevice>,
     ) {
-        let adb_state = discover_adb_devices();
+        let mut to_deregister: Vec<String> = Vec::new();
 
-        for serial in registered_serials {
+        for serial in registered_serials.iter() {
             let adb_status = adb_state
                 .get(serial)
                 .map(|d| d.status.clone())
@@ -383,15 +412,21 @@ impl Provider {
                     last_reported.insert(serial.clone(), report_status);
                 }
                 Err(ref e) if e.contains("404") => {
-                    // Device was deregistered on the backend side — log and skip;
-                    // it will be re-registered on the next successful registration cycle.
-                    warn!(%serial, "{}", e);
+                    // Device no longer exists on the backend — remove from our
+                    // tracked set so it can be re-registered on the next poll.
+                    warn!(%serial, "Device deregistered on backend (404) — will re-register on next poll");
+                    to_deregister.push(serial.clone());
                 }
                 Err(e) => {
                     error!(%serial, "Failed to report status: {}", e);
                     // Don't update last_reported — retry on next poll.
                 }
             }
+        }
+
+        for serial in to_deregister {
+            registered_serials.remove(&serial);
+            last_reported.remove(&serial);
         }
     }
 

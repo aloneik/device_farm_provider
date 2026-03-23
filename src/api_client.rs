@@ -219,6 +219,50 @@ impl ApiClient {
         Err(format!("Exhausted {MAX_ATTEMPTS} retries for '{serial}'"))
     }
 
+    // ─── Heartbeat ────────────────────────────────────────────────────────
+
+    /// Send a `POST /providers/{id}/heartbeat` keep-alive.
+    ///
+    /// Returns `Ok(())` on 2xx.
+    /// Returns `Err(ApiError::UnknownProvider)` on 404 (fatal — provider ID unknown).
+    /// Retries once after 1 s on transient errors before returning `Err(Transient(...))`.
+    pub async fn send_heartbeat(&self, provider_id: &str) -> Result<(), ApiError> {
+        let url = format!("{}/providers/{}/heartbeat", self.api_base_url, provider_id);
+
+        for attempt in 1u32..=2 {
+            match self.http.post(&url).send().await {
+                Ok(resp) => match resp.status().as_u16() {
+                    200..=299 => return Ok(()),
+                    404 => return Err(ApiError::UnknownProvider),
+                    code => {
+                        if attempt < 2 {
+                            warn!(provider_id, code, "Heartbeat transient error, retrying in 1 s");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        } else {
+                            return Err(ApiError::Transient(format!(
+                                "Heartbeat HTTP {code} for provider '{provider_id}'"
+                            )));
+                        }
+                    }
+                },
+                Err(e) => {
+                    if attempt < 2 {
+                        warn!(provider_id, error = %e, "Heartbeat network error, retrying in 1 s");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    } else {
+                        return Err(ApiError::Transient(format!(
+                            "Heartbeat network error for provider '{provider_id}': {e}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        Err(ApiError::Transient(format!(
+            "Heartbeat exhausted retries for provider '{provider_id}'"
+        )))
+    }
+
     // ─── SSE connection ───────────────────────────────────────────────────
 
     /// Open `GET /providers/{id}/connect` and stream parsed events into `tx`.

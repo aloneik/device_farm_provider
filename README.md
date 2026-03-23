@@ -16,8 +16,8 @@ and reports their real-time status to a central **Device Farm API**.
 └─────────────────────────┘
 ```
 
-1. On startup the provider discovers all connected devices (via `adb devices` plus
-   the optional `devices.toml` static list) and reports each device's current status.
+1. On startup the provider connects to the farm SSE stream, receives its authoritative
+   device list, discovers locally connected devices via `adb devices`, and registers each.
 2. On every poll cycle it compares the current state against what it last reported.
    Any change is immediately pushed to the API.
 3. Network / transient HTTP errors are retried with exponential back-off
@@ -34,8 +34,9 @@ and reports their real-time status to a central **Device Farm API**.
 | `unauthorized`      | `Offline`   |
 | Not visible to adb  | `Offline`   |
 
-`Busy` is reported when a device entry is explicitly set to `Busy` programmatically
-(extend `discover_adb_devices()` to detect active instrumentation sessions if needed).
+`Busy` is set by the farm (e.g. when a consumer books a device) and broadcast to the
+provider via the SSE stream. The provider respects `Busy` and will not overwrite it
+with `Available` until the device physically disconnects from USB.
 
 ---
 
@@ -61,31 +62,31 @@ The binary is placed at `target/release/device_farm_provider` (or `.exe` on Wind
 
 ## Configuration
 
-All configuration is via environment variables — no restart needed if you use a
-`.env` file with a process manager.
+Configuration is loaded in this order (highest priority first):
+1. Environment variable
+2. `provider.toml` in the working directory
+3. Hardcoded default
 
-| Variable            | Default                   | Description                        |
-|---------------------|---------------------------|------------------------------------|
-| `DEVICE_FARM_URL`   | `http://localhost:3000`   | Base URL of the Device Farm API    |
-| `POLL_INTERVAL_SECS`| `5`                       | Seconds between `adb devices` polls|
+| Variable                    | Default                   | Required | Description                               |
+|-----------------------------|---------------------------|----------|-------------------------------------------|
+| `PROVIDER_ID`               | —                         | ✅       | Unique provider ID registered in the farm |
+| `DEVICE_FARM_URL`           | `http://localhost:3000`   |          | Base URL of the Device Farm API           |
+| `POLL_INTERVAL_SECS`        | `5`                       |          | Seconds between `adb devices` polls       |
+| `HEARTBEAT_INTERVAL_SECS`   | `30`                      |          | Seconds between heartbeat POSTs           |
 
-### Optional: `devices.toml`
+### Optional: `provider.toml`
 
-Place a `devices.toml` file in the **working directory** where you launch the binary
-to track specific serials even when adb can't see them:
+Place a `provider.toml` file in the working directory as an alternative to environment
+variables (useful for machines where setting persistent env vars is inconvenient):
 
 ```toml
-[[devices]]
-serial = "R5CT204WXYZ"
-
-[[devices]]
-serial = "F2LX9K3MABC"
+provider_id             = "lab-east"
+device_farm_url         = "http://farm.internal:3000"
+poll_interval_secs      = 5
+heartbeat_interval_secs = 30
 ```
 
-Devices listed here that are not visible to `adb` will be reported as `Offline`.
-Devices found by `adb` that are not listed here are also tracked automatically.
-
----
+Environment variables always override values in `provider.toml`.
 
 ## Run
 
@@ -187,8 +188,13 @@ F2LX9K3MABC cable pulled — disappears from adb devices
 ```
 device_farm_provider/
 ├── Cargo.toml        # Dependencies
-├── devices.toml      # Optional static device serial list
+├── provider.toml     # Optional local configuration file
 ├── README.md
 └── src/
-    └── main.rs       # Full implementation (~260 lines)
+    ├── api_client.rs # HTTP + SSE client
+    ├── config.rs     # Configuration loading (env + provider.toml)
+    ├── discovery.rs  # adb device discovery
+    ├── models.rs     # Shared data types
+    ├── provider.rs   # Core orchestration
+    └── main.rs       # Entry point
 ```
